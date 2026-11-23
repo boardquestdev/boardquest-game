@@ -3,6 +3,28 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { logArenaIntegrityIncidentAction } from '@/app/actions/arena';
 
+/**
+ * Detects iOS, iPadOS (including iPad in Desktop Mode reporting MacIntel), and iPod devices.
+ * On WebKit / iOS / iPadOS, native element fullscreen (webkitRequestFullscreen) is hardcoded
+ * to forcefully exit fullscreen whenever an input/textarea is focused or virtual keyboard opens,
+ * displaying a system security warning or dropping fullscreen entirely.
+ * We use CSS simulated fullscreen on iOS/iPadOS to provide a flawless, unbroken experience.
+ */
+export function isIOSDevice(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const platform = (navigator as any).platform || '';
+  const maxTouchPoints = navigator.maxTouchPoints || 0;
+
+  // 1. Classic iOS user agent (iPhone, iPod, iPad)
+  const isClassicIOS = /iPad|iPhone|iPod/.test(ua);
+
+  // 2. iPadOS 13+ in desktop mode (identifies as MacIntel with touch points)
+  const isIPadDesktop = (platform === 'MacIntel' || /Macintosh/.test(ua)) && maxTouchPoints > 1;
+
+  return isClassicIOS || isIPadDesktop;
+}
+
 export interface UseArenaIntegrityOptions {
   isActive: boolean;
   targetElementRef?: React.RefObject<HTMLElement | null>;
@@ -40,6 +62,17 @@ export function useArenaIntegrity({
   const strikesRef = useRef(0);
   strikesRef.current = strikes;
 
+  // Tracks recent interactions with text inputs to prevent false-positive fullscreen/blur strikes
+  const lastInputInteractionTimeRef = useRef<number>(0);
+
+  const isInputFocused = useCallback(() => {
+    if (typeof document === 'undefined') return false;
+    const activeEl = document.activeElement;
+    if (!activeEl) return false;
+    const tag = activeEl.tagName?.toLowerCase();
+    return tag === 'input' || tag === 'textarea' || (activeEl as HTMLElement).isContentEditable;
+  }, []);
+
   // Debounce ref per violation reason to avoid Alt-Tab or Esc duplicate infractions
   const lastViolationTimesRef = useRef<Record<string, number>>({});
 
@@ -67,7 +100,11 @@ export function useArenaIntegrity({
   useEffect(() => {
     if (typeof document !== 'undefined') {
       const el = document.documentElement as any;
-      const supported = !!(
+      const isApple = isIOSDevice();
+      // On iOS and iPadOS, WebKit forbids typing/virtual keyboard in native element fullscreen,
+      // which causes native fullscreen to immediately crash/exit whenever an input field is focused.
+      // Therefore, we treat native element fullscreen as unsupported on iOS/iPadOS and use robust CSS fullscreen.
+      const supported = !isApple && !!(
         document.fullscreenEnabled ||
         el.requestFullscreen ||
         el.webkitRequestFullscreen ||
@@ -75,13 +112,26 @@ export function useArenaIntegrity({
         el.msRequestFullscreen
       );
       setIsNativeFsSupported(supported);
-      setIsFullscreen(isCurrentlyFullscreen());
+      setIsFullscreen(isApple ? true : isCurrentlyFullscreen());
     }
   }, [isCurrentlyFullscreen]);
 
   const enterFullscreen = useCallback(async () => {
     try {
       if (typeof document === 'undefined') return;
+      if (isIOSDevice()) {
+        // If native fullscreen was somehow active on iPad, exit it cleanly to avoid WebKit keyboard conflicts
+        if (isCurrentlyFullscreen()) {
+          try {
+            const doc = document as any;
+            if (doc.exitFullscreen) await doc.exitFullscreen();
+            else if (doc.webkitExitFullscreen) await doc.webkitExitFullscreen();
+          } catch (_) {}
+        }
+        setIsFullscreen(true);
+        wasFullscreenRef.current = true;
+        return;
+      }
       const el = (targetElementRef?.current || document.documentElement) as any;
       if (el.requestFullscreen) {
         await el.requestFullscreen();
@@ -100,11 +150,16 @@ export function useArenaIntegrity({
       setIsFullscreen(true);
       wasFullscreenRef.current = true;
     }
-  }, [targetElementRef]);
+  }, [isCurrentlyFullscreen, targetElementRef]);
 
   const exitFullscreen = useCallback(async () => {
     try {
       if (typeof document === 'undefined') return;
+      if (isIOSDevice()) {
+        setIsFullscreen(false);
+        wasFullscreenRef.current = false;
+        return;
+      }
       const doc = document as any;
       if (doc.exitFullscreen && isCurrentlyFullscreen()) {
         await doc.exitFullscreen();
@@ -193,7 +248,16 @@ export function useArenaIntegrity({
       if (active) {
         wasFullscreenRef.current = true;
       } else {
-        // Any time fullscreen drops while trial simulation is active, warn the student
+        // If fullscreen dropped because the user just tapped/focused a quiz input field or textarea (e.g. virtual keyboard presentation),
+        // DO NOT penalize the student! Keep simulated fullscreen active so the UI remains clean and unbroken.
+        const isInteractingWithInput = isInputFocused() || (Date.now() - lastInputInteractionTimeRef.current < 2500);
+        if (isInteractingWithInput) {
+          setIsFullscreen(true);
+          wasFullscreenRef.current = true;
+          return;
+        }
+
+        // Any time fullscreen drops while trial simulation is active without input focus, warn the student
         if (isActive) {
           recordViolation('fullscreen_exit');
         }
@@ -224,6 +288,11 @@ export function useArenaIntegrity({
       // If fullscreen exit just happened within 1.2s, ignore this blur as an OS window-frame switch artifact
       const lastFsExit = lastViolationTimesRef.current['fullscreen_exit'] || 0;
       if (Date.now() - lastFsExit < 1200) {
+        return;
+      }
+      // If student is typing in an input or virtual keyboard just opened, ignore window blur
+      const isInteractingWithInput = isInputFocused() || (Date.now() - lastInputInteractionTimeRef.current < 2500);
+      if (isInteractingWithInput) {
         return;
       }
       // Immediately shield content so questions cannot be seen or snipped in the background
@@ -292,14 +361,36 @@ export function useArenaIntegrity({
 
     const handleContextMenu = (e: MouseEvent) => {
       if (!isActive) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.closest?.('input, textarea, [contenteditable="true"]'))) {
+        return;
+      }
       e.preventDefault();
       recordViolation('copy_attempt');
     };
 
     const handleCopy = (e: ClipboardEvent) => {
       if (!isActive) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.closest?.('input, textarea, [contenteditable="true"]'))) {
+        return;
+      }
       e.preventDefault();
       recordViolation('copy_attempt');
+    };
+
+    const handleFocusIn = (e: FocusEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        lastInputInteractionTimeRef.current = Date.now();
+      }
+    };
+
+    const handlePointerOrTouch = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.closest?.('input, textarea, [contenteditable="true"]'))) {
+        lastInputInteractionTimeRef.current = Date.now();
+      }
     };
 
     const fsEvents = ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange', 'MSFullscreenChange'];
@@ -312,6 +403,9 @@ export function useArenaIntegrity({
     document.addEventListener('contextmenu', handleContextMenu);
     document.addEventListener('copy', handleCopy);
     document.addEventListener('cut', handleCopy);
+    window.addEventListener('focusin', handleFocusIn, true);
+    window.addEventListener('touchstart', handlePointerOrTouch, { capture: true, passive: true });
+    window.addEventListener('pointerdown', handlePointerOrTouch, { capture: true, passive: true });
 
     return () => {
       fsEvents.forEach(evt => document.removeEventListener(evt, handleFsChange));
@@ -323,14 +417,18 @@ export function useArenaIntegrity({
       document.removeEventListener('contextmenu', handleContextMenu);
       document.removeEventListener('copy', handleCopy);
       document.removeEventListener('cut', handleCopy);
+      window.removeEventListener('focusin', handleFocusIn, true);
+      window.removeEventListener('touchstart', handlePointerOrTouch, { capture: true });
+      window.removeEventListener('pointerdown', handlePointerOrTouch, { capture: true });
     };
-  }, [isActive, isCurrentlyFullscreen, isWarningModalOpen, recordViolation, dismissWarningModal]);
+  }, [isActive, isCurrentlyFullscreen, isInputFocused, isWarningModalOpen, recordViolation, dismissWarningModal]);
 
   const resetIntegrity = useCallback(() => {
     setStrikes(0);
     setIsShieldActive(false);
     setIsWarningModalOpen(false);
     lastViolationTimesRef.current = {};
+    lastInputInteractionTimeRef.current = 0;
   }, []);
 
   return {

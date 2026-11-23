@@ -72,7 +72,7 @@ import { AnemiaSlashAnimator } from '@/components/game/AnemiaSlashAnimator';
 import { ColossusFistAnimator } from '@/components/game/ColossusFistAnimator';
 import { ParaffinBallsAnimator } from '@/components/game/ParaffinBallsAnimator';
 import { FixationNailedAnimator } from '@/components/game/FixationNailedAnimator';
-import { useArenaIntegrity } from '@/hooks/useArenaIntegrity';
+import { useArenaIntegrity, isIOSDevice } from '@/hooks/useArenaIntegrity';
 import { ArenaIntegrityOverlay } from '@/components/quest/ArenaIntegrityOverlay';
 
 const SUBJECT_METADATA: Record<string, {
@@ -537,6 +537,14 @@ export default function LearningQuest() {
   // Sync fullscreen state with native browser events (e.g. hitting ESC, vendor events)
   useEffect(() => {
     const handleFullscreenChange = () => {
+      // On iOS/iPadOS, WebKit element fullscreen is avoided in favor of CSS fullscreen
+      if (isIOSDevice()) return;
+      const isInputActive = typeof document !== 'undefined' && (
+        document.activeElement?.tagName === 'INPUT' ||
+        document.activeElement?.tagName === 'TEXTAREA' ||
+        (document.activeElement as HTMLElement)?.isContentEditable
+      );
+      if (isInputActive) return;
       setIsFullscreen(isCurrentlyFullscreen());
     };
 
@@ -560,7 +568,7 @@ export default function LearningQuest() {
 
   const toggleFullscreen = async () => {
     try {
-      const activeFs = isCurrentlyFullscreen() || isFullscreen;
+      const activeFs = (isCurrentlyFullscreen() && !isIOSDevice()) || isFullscreen;
       if (isStarted && !isFinished) {
         if (activeFs) {
           // Exiting fullscreen during an active battle simulation triggers the integrity warning!
@@ -5509,7 +5517,7 @@ export default function LearningQuest() {
     return (
       <div
         ref={fullscreenRef}
-        className={cn("min-h-full flex flex-col bg-background text-foreground", isFullscreen ? "h-screen w-screen overflow-y-auto" : "")}
+        className={cn("min-h-full flex flex-col bg-background text-foreground", isFullscreen ? "fixed inset-0 z-[100] h-screen h-[100dvh] w-screen overflow-y-auto" : "")}
       >
         <div className="flex-1 max-w-4xl w-full mx-auto py-6 sm:py-8 md:py-12 px-3 sm:px-4 md:px-6 space-y-6 sm:space-y-8 md:space-y-12 animate-in fade-in zoom-in duration-500">
           {/* For standard learning/test modes, show the original header */}
@@ -6265,7 +6273,7 @@ export default function LearningQuest() {
         ref={fullscreenRef}
         className={cn(
           "min-h-full flex flex-col bg-background transition-transform",
-          isFullscreen ? "h-screen w-screen" : "",
+          isFullscreen ? "fixed inset-0 z-[100] h-screen h-[100dvh] w-screen" : "",
           (introPhase === 'cutscene' || introPhase === 'vs') ? "overflow-hidden" : (isFullscreen ? "overflow-y-auto no-scrollbar" : "no-scrollbar"),
           hitFlash && "animate-shake"
         )}
